@@ -79,6 +79,8 @@ final class Model: ObservableObject {
     @Published var question = ""
     @Published var answer = ""
     @Published var weather = "—"
+    private var weatherNote = ""
+    private var weatherTime = Date.distantPast
     @Published var sky = "cloud.fill"
     private var wasPlugged: Bool?
     @Published var listening = false
@@ -249,12 +251,35 @@ final class Model: ObservableObject {
 
     func loadWeather() {
         let c = Model.cities.first { $0.0 == city } ?? Model.cities[0]
-        let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(c.1)&longitude=\(c.2)&current=temperature_2m,weather_code,is_day")!
+        let url = URL(string: "https://api.open-meteo.com/v1/forecast?latitude=\(c.1)&longitude=\(c.2)&current=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=2&timezone=auto")!
         URLSession.shared.dataTask(with: url) { data, _, _ in
             guard let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let now = json["current"] as? [String: Any],
                   let t = now["temperature_2m"] as? Double, let code = now["weather_code"] as? Int else { return }
             let day = now["is_day"] as? Int != 0
+            // AI에게 알려줄 날씨 요약
+            func word(_ c: Int) -> String {
+                switch c {
+                case 0: return "맑음"
+                case 1...3: return "구름"
+                case 45, 48: return "안개"
+                case 71...77, 85, 86: return "눈"
+                case 95...99: return "뇌우"
+                default: return "비"
+                }
+            }
+            var note = "\(c.0) 날씨. 지금: \(word(code)), \(t)°C."
+            if let d = json["daily"] as? [String: Any],
+               let codes = d["weather_code"] as? [Int],
+               let high = d["temperature_2m_max"] as? [Double],
+               let low = d["temperature_2m_min"] as? [Double] {
+                let rain = d["precipitation_probability_max"] as? [Any] ?? []
+                for i in 0..<min(2, codes.count, high.count, low.count) {
+                    note += " \(i == 0 ? "오늘" : "내일"): \(word(codes[i])), 최고 \(high[i])°C, 최저 \(low[i])°C"
+                    if i < rain.count, let p = rain[i] as? Int { note += ", 강수확률 \(p)%" }
+                    note += "."
+                }
+            }
             let sky: String
             switch code {
             case 0: sky = day ? "sun.max.fill" : "moon.stars.fill"
@@ -264,7 +289,10 @@ final class Model: ObservableObject {
             case 95...99: sky = "cloud.bolt.rain.fill"
             default: sky = "cloud.rain.fill"
             }
-            DispatchQueue.main.async { self.weather = String(format: "%.0f°", t); self.sky = sky }
+            DispatchQueue.main.async {
+                self.weather = String(format: "%.0f°", t); self.sky = sky
+                self.weatherNote = note; self.weatherTime = Date()
+            }
         }.resume()
     }
 
@@ -280,12 +308,20 @@ final class Model: ObservableObject {
             mood = .sad; answer = "메뉴 막대 ☺︎에서 Gemini API 키를 먼저 설정하세요."; return
         }
         mood = .thinking; answer = ""; question = ""
+        var guide = "사용자의 언어로 2~3문장 이내로 간결하게 답해. 마크다운은 쓰지 마."
+        // 1시간 이내에 받은 날씨만 전달
+        if !weatherNote.isEmpty && weatherNote.hasPrefix(city) && Date().timeIntervalSince(weatherTime) < 3600 {
+            guide += " 날씨 질문에는 다음 정보를 사용해. \(weatherNote)"
+        } else {
+            guide += " 지금은 날씨 정보가 없으니 날씨를 지어내지 마."
+        }
+        guide += " 제공되지 않은 지역이나 날짜의 날씨는 모른다고 답해."
         var request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         request.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "system_instruction": ["parts": [["text": "사용자의 언어로 2~3문장 이내로 간결하게 답해. 마크다운은 쓰지 마."]]],
+            "system_instruction": ["parts": [["text": guide]]],
             "contents": [["parts": parts]]])
         Task {
             var text = "", raw = "", status = 0
@@ -2937,6 +2973,6 @@ codesign --force --sign - "$APP"
 mkdir -p ~/Applications
 rm -rf ~/Applications/NotchIsland.app
 cp -R "$APP" ~/Applications/
-echo "완료: v10"
+echo "완료: v11"
 touch ~/Applications/NotchIsland.app   # Finder 아이콘 새로고침
 open ~/Applications/NotchIsland.app
