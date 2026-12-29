@@ -3,6 +3,7 @@ import SwiftUI
 import IOKit.ps
 import Speech
 import AVFoundation
+import ScreenCaptureKit
 import Security
 
 // MARK: - 온도 센서 (Apple Silicon, 비공개 IOKit API)
@@ -53,6 +54,63 @@ final class Thermals {
     }
 }
 
+// MARK: - 시스템 소리 크기 (저장하거나 전송하지 않음)
+
+final class MusicMeter: NSObject, SCStreamOutput, SCStreamDelegate {
+    var onLevel: (Double) -> Void = { _ in }
+    private var capture: SCStream?
+    private var busy = false
+
+    func start() {
+        guard capture == nil, !busy, CGPreflightScreenCaptureAccess() else { return }
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                  let display = content.displays.first else { return }
+            let config = SCStreamConfiguration()
+            config.capturesAudio = true
+            config.excludesCurrentProcessAudio = true
+            config.width = 2
+            config.height = 2
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+            let new = SCStream(filter: SCContentFilter(display: display, excludingWindows: []),
+                               configuration: config, delegate: self)
+            do {
+                try new.addStreamOutput(self, type: .audio, sampleHandlerQueue: DispatchQueue(label: "music"))
+                try await new.startCapture()
+                capture = new
+            } catch {}
+        }
+    }
+
+    func stop() {
+        capture?.stopCapture { _ in }
+        capture = nil
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .audio else { return }
+        var sum: Float = 0
+        var count = 0
+        try? buffer.withAudioBufferList { list, _ in
+            for channel in list {
+                guard let data = channel.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                let n = Int(channel.mDataByteSize) / MemoryLayout<Float>.size
+                for i in 0..<n { sum += data[i] * data[i] }
+                count += n
+            }
+        }
+        guard count > 0 else { return }
+        let rms = Double((sum / Float(count)).squareRoot())
+        DispatchQueue.main.async { self.onLevel(rms) }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        DispatchQueue.main.async { self.capture = nil }
+    }
+}
+
 // MARK: - 시스템 정보
 
 final class Model: ObservableObject {
@@ -72,6 +130,33 @@ final class Model: ObservableObject {
     @Published var question = ""
     @Published var answer = ""
     @Published var weather = "—"
+    @Published var music = false
+    @Published var volume = 0.0
+    private var soundStart = Date.distantPast
+    private var lastSound = Date.distantPast
+    private var lastDraw = Date.distantPast
+
+    func hear(_ rms: Double) {
+        let now = Date()
+        if rms > 0.004 {
+            if now.timeIntervalSince(lastSound) > 0.5 { soundStart = now }
+            lastSound = now
+        }
+        updateMusic()
+        if music && now.timeIntervalSince(lastDraw) > 0.05 {
+            lastDraw = now
+            volume = min(1, rms * 5)
+        }
+    }
+
+    /// 1초 넘게 이어지면 음악, 2초 조용하면 정지 (짧은 알림음은 무시)
+    func updateMusic() {
+        if Date().timeIntervalSince(lastSound) > 2 {
+            if music { music = false; volume = 0 }
+        } else if !music && lastSound.timeIntervalSince(soundStart) > 1 {
+            music = true
+        }
+    }
     private var weatherNote = ""
     private var weatherTime = Date.distantPast
     @Published var sky = "cloud.fill"
@@ -425,6 +510,9 @@ struct Face: View {
             if m.listening && (m.mood != .happy || !m.question.isEmpty) {
                 VoiceIcon(level: m.level)
                     .transition(.scale(scale: 0.1).combined(with: .opacity))
+            } else if m.music && !m.aiOpen {
+                MusicIcon(level: m.volume)
+                    .transition(.scale(scale: 0.1).combined(with: .opacity))
             } else if m.charging && !m.aiOpen {
                 ChargeIcon()
                 .transition(.scale.combined(with: .opacity))
@@ -434,6 +522,7 @@ struct Face: View {
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.6), value: m.charging)
         .animation(.spring(response: 0.5, dampingFraction: 0.55), value: m.listening)
+        .animation(.spring(response: 0.5, dampingFraction: 0.6), value: m.music)
     }
 }
 
@@ -452,6 +541,32 @@ struct ChargeIcon: View {
         .rotationEffect(.degrees(shown ? 0 : -360))
         .scaleEffect(shown ? 1 : 0.2)
         .onAppear { withAnimation(.spring(response: 0.7, dampingFraction: 0.65)) { shown = true } }
+    }
+}
+
+struct MusicIcon: View {
+    let level: Double
+    @State private var shown = false
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { time in
+            let t = time.date.timeIntervalSinceReferenceDate
+            HStack(spacing: 2) {
+                ForEach(0..<6, id: \.self) { i in
+                    let weight = [0.6, 0.65, 0.85, 1.0, 0.85, 0.75][i]
+                    let wave = abs(sin(t * 7 + Double(i) * 1.7))
+                    let height = 5 + 17 * weight * level * (0.6 + 0.4 * wave)
+                    Capsule()
+                        .fill(LinearGradient(colors: [Color(red: 0.55, green: 0.68, blue: 0.86),
+                                                      Color(red: 0.86, green: 0.78, blue: 0.68)],
+                                             startPoint: .top, endPoint: .bottom))
+                        .frame(width: 3, height: shown ? height : 3)
+                }
+            }
+            .animation(.easeOut(duration: 0.1), value: level)
+        }
+        .frame(width: 30, height: 24)
+        .rotationEffect(.degrees(shown ? 0 : -180))
+        .onAppear { withAnimation(.spring(response: 0.6, dampingFraction: 0.6)) { shown = true } }
     }
 }
 
@@ -777,6 +892,7 @@ final class ClickView: NSHostingView<IslandView> {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let model = Model()
     var panel: KeyPanel!
+    let meter = MusicMeter()
     var statusItem: NSStatusItem!
     var screen: NSScreen?
 
@@ -811,6 +927,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.onClose = { [weak self] in self?.closeAI() }
         model.onMic = { [weak self] in self?.toggleAI() }
         model.listen()
+        meter.onLevel = { [weak self] in self?.model.hear($0) }
+        if musicOn {
+            if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+            meter.start()
+        }
         Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in self?.model.loadWeather() }
 
         for (interval, action) in [(0.08, #selector(trackMouse)), (1.0, #selector(refresh))] {
@@ -849,12 +970,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wake.target = self
         wake.state = model.wakeEnabled ? .on : .off
         menu.insertItem(wake, at: 1)
+        let music = NSMenuItem(title: "음악 반응", action: #selector(toggleMusic(_:)), keyEquivalent: "")
+        music.target = self
+        music.state = musicOn ? .on : .off
+        menu.insertItem(music, at: 2)
     }
 
     @objc func toggleWake(_ item: NSMenuItem) {
         UserDefaults.standard.set(!model.wakeEnabled, forKey: "wake")
         item.state = model.wakeEnabled ? .on : .off
         if !model.aiOpen { model.stopListening(); model.listen() }
+    }
+
+    var musicOn: Bool { UserDefaults.standard.object(forKey: "music") as? Bool ?? true }
+    @objc func toggleMusic(_ item: NSMenuItem) {
+        UserDefaults.standard.set(!musicOn, forKey: "music")
+        item.state = musicOn ? .on : .off
+        if musicOn { _ = CGRequestScreenCaptureAccess(); meter.start() }
+        else { meter.stop(); model.music = false }
     }
 
     @objc func pickCity(_ item: NSMenuItem) {
@@ -932,6 +1065,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func refresh() {
         model.sampleCPU()
         model.readPower()
+        model.updateMusic()
+        if musicOn { meter.start() }
         if model.expanded { model.sampleDetails() }
     }
 }
