@@ -4,6 +4,8 @@ import IOKit.ps
 import Speech
 import AVFoundation
 import ScreenCaptureKit
+import CoreWLAN
+import CoreLocation
 import Security
 
 // MARK: - 온도 센서 (Apple Silicon, 비공개 IOKit API)
@@ -111,6 +113,176 @@ final class MusicMeter: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 }
 
+// MARK: - Wi-Fi
+
+final class WiFi: NSObject, ObservableObject, CLLocationManagerDelegate {
+    @Published var current: String?
+    @Published var networks: [CWNetwork] = []
+    @Published var link = 0.0       // 연결 속도 (Mbps)
+    @Published var down = 0.0       // 실제 수신 (MB/s)
+    @Published var up = 0.0
+    @Published var message = ""
+    @Published var target: CWNetwork?   // 암호 입력이 필요한 네트워크
+    @Published var busy = false
+    private let location = CLLocationManager()
+    private var last: (rx: UInt32, tx: UInt32, time: Date)?
+    private var interface: CWInterface? { CWWiFiClient.shared().interface() }
+
+    /// macOS는 네트워크 이름을 보려면 위치 권한이 필요함
+    func open() {
+        location.delegate = self
+        if location.authorizationStatus == .notDetermined { location.requestWhenInUseAuthorization() }
+        sample()
+        scan()
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) { scan() }
+
+    func scan() {
+        guard !busy, let interface else { return }
+        busy = true
+        message = "검색 중…"
+        DispatchQueue.global().async {
+            let found = (try? interface.scanForNetworks(withName: nil)) ?? []
+            var best: [String: CWNetwork] = [:]
+            for n in found {
+                guard let name = n.ssid, !name.isEmpty else { continue }
+                if n.rssiValue > (best[name]?.rssiValue ?? -999) { best[name] = n }
+            }
+            DispatchQueue.main.async {
+                self.busy = false
+                self.networks = best.values.sorted { $0.rssiValue > $1.rssiValue }
+                self.message = self.networks.isEmpty ? "목록이 없어요. Wi-Fi와 위치 서비스 권한을 확인하세요." : ""
+                self.current = interface.ssid()
+            }
+        }
+    }
+
+    func join(_ network: CWNetwork, password: String?) {
+        guard !busy, let interface else { return }
+        busy = true
+        message = "연결 중…"
+        DispatchQueue.global().async {
+            var failure: Error?
+            do { try interface.associate(to: network, password: password) } catch { failure = error }
+            DispatchQueue.main.async {
+                self.busy = false
+                if let failure {
+                    if password == nil && !network.supportsSecurity(.none) {
+                        self.target = network
+                        self.message = ""
+                    } else {
+                        self.message = "연결 실패: \(failure.localizedDescription)"
+                    }
+                } else {
+                    self.target = nil
+                    self.message = ""
+                    self.current = network.ssid
+                }
+            }
+        }
+    }
+
+    func sample() {
+        guard let interface, let name = interface.interfaceName else { return }
+        current = interface.ssid()
+        link = interface.transmitRate()
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0 else { return }
+        defer { freeifaddrs(list) }
+        var p = list
+        while let item = p {
+            let a = item.pointee
+            if String(cString: a.ifa_name) == name, a.ifa_addr?.pointee.sa_family == UInt8(AF_LINK), let raw = a.ifa_data {
+                let d = raw.assumingMemoryBound(to: if_data.self).pointee
+                let now = Date()
+                if let last, now.timeIntervalSince(last.time) < 3 {
+                    let t = max(0.1, now.timeIntervalSince(last.time))
+                    down = Double(d.ifi_ibytes &- last.rx) / t / 1e6
+                    up = Double(d.ifi_obytes &- last.tx) / t / 1e6
+                }
+                last = (d.ifi_ibytes, d.ifi_obytes, now)
+            }
+            p = a.ifa_next
+        }
+    }
+}
+
+struct WiFiPage: View {
+    @ObservedObject var m: Model
+    @ObservedObject var wifi: WiFi
+    let glass: Bool
+    @State private var password = ""
+
+    var icon: some View {
+        Image(systemName: "wifi").resizable().scaledToFit().frame(width: 100, height: 76)
+    }
+
+    var body: some View {
+        HStack(spacing: 16) {
+            VStack(spacing: 4) {
+                ZStack {
+                    icon.foregroundColor(.white.opacity(0.18))
+                    Liquid(level: wifi.link / 1200, color: .cyan, glass: glass)
+                        .frame(width: 100, height: 76)
+                        .mask(icon)
+                }
+                Text(String(format: "%.0f Mbps", wifi.link)).font(.system(size: 17, weight: .semibold))
+                Text(String(format: "↓%.1f ↑%.1f MB/s", wifi.down, wifi.up))
+                    .font(.system(size: 11)).monospacedDigit().foregroundColor(.gray)
+            }
+            .frame(width: 125)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(wifi.current ?? "Wi-Fi").font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    Spacer()
+                    Button { wifi.scan() } label: { Image(systemName: "arrow.clockwise") }.disabled(wifi.busy)
+                }
+                if !wifi.message.isEmpty {
+                    Text(wifi.message).font(.system(size: 11)).foregroundColor(.orange).lineLimit(2)
+                }
+                if let target = wifi.target {
+                    Text("\(target.ssid ?? "") 암호").font(.system(size: 12))
+                    SecureField("암호", text: $password).onSubmit { connect(target) }
+                    HStack {
+                        Button("연결") { connect(target) }.disabled(wifi.busy)
+                        Button("취소") { m.onClose() }
+                    }
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 7) {
+                            ForEach(wifi.networks, id: \.self) { n in
+                                Button { wifi.join(n, password: nil) } label: {
+                                    HStack {
+                                        Image(systemName: n.ssid == wifi.current ? "checkmark" : "wifi").frame(width: 16)
+                                        Text(n.ssid ?? "").lineLimit(1)
+                                        Spacer()
+                                        if !n.supportsSecurity(.none) { Image(systemName: "lock.fill").font(.system(size: 9)) }
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .disabled(wifi.busy || n.ssid == wifi.current)
+                            }
+                        }
+                        .font(.system(size: 12))
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+        }
+        .onAppear { wifi.open() }
+        .onChange(of: wifi.target) { target in
+            password = ""
+            m.pinned = target != nil    // 암호 입력 중에는 아일랜드를 접지 않음
+        }
+    }
+
+    func connect(_ network: CWNetwork) {
+        guard !password.isEmpty else { return }
+        wifi.join(network, password: password)
+    }
+}
+
 // MARK: - 시스템 정보
 
 final class Model: ObservableObject {
@@ -131,6 +303,8 @@ final class Model: ObservableObject {
     @Published var answer = ""
     @Published var weather = "—"
     @Published var music = false
+    @Published var pinned = false
+    let wifi = WiFi()
     @Published var volume = 0.0
     private var soundStart = Date.distantPast
     private var lastSound = Date.distantPast
@@ -618,7 +792,8 @@ struct IslandView: View {
                 VStack(spacing: 10) {
                     tabs
                     Group {
-                        if m.tab == 0 { thermal } else if m.tab == 1 { batteryPage } else { memory }
+                        if m.tab == 0 { thermal } else if m.tab == 1 { batteryPage } else if m.tab == 2 { memory }
+                        else { WiFiPage(m: m, wifi: m.wifi, glass: glass) }
                     }
                     .frame(height: 160)
                 }
@@ -647,7 +822,7 @@ struct IslandView: View {
 
     var tabs: some View {
         HStack(spacing: 6) {
-            ForEach(Array(["기판·CPU", "배터리", "메모리"].enumerated()), id: \.offset) { i, title in
+            ForEach(Array(["기판·CPU", "배터리", "메모리", "Wi-Fi"].enumerated()), id: \.offset) { i, title in
                 Button { m.tab = i } label: {
                     Text(title).font(.system(size: 12, weight: .medium))
                         .padding(.horizontal, 12).padding(.vertical, 5)
@@ -1024,6 +1199,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func closeAI() {
         model.stopListening()
+        model.pinned = false
+        model.wifi.target = nil
         model.aiOpen = false
         model.expanded = false
         panel.orderOut(nil)               // 키보드 입력을 이전 앱에 돌려줌
@@ -1055,7 +1232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let zone = NSRect(x: x, y: s.frame.maxY - height, width: width, height: height + 1)
         let inside = zone.contains(NSEvent.mouseLocation)
         panel.ignoresMouseEvents = !inside
-        if model.aiOpen { return }
+        if model.aiOpen || model.pinned { return }
         if inside != model.expanded {
             if inside { model.sampleDetails() }
             model.expanded = inside
@@ -1066,6 +1243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.sampleCPU()
         model.readPower()
         model.updateMusic()
+        if model.expanded && model.tab == 3 { model.wifi.sample() }
         if musicOn { meter.start() }
         if model.expanded { model.sampleDetails() }
     }
